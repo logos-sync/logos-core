@@ -54,20 +54,36 @@ struct Event {
 };
 
 // What the library knows about one peer (diagnostics; read-only for the app).
+//
+// A peer is a member of the group (online) when it was heard directly within
+// staleUs, or when relayed information about it is fresh enough: "age" travels
+// with every relay entry and only grows, so a dead node ages out everywhere.
 struct PeerInfo {
   bool     used = false;
-  bool     online = false;
+  bool     online = false;      // member of the group (direct or relayed)
+  bool     direct = false;      // heard directly within staleUs
+  bool     left = false;        // announced leaving (tombstone, relayed for staleUs)
   uint16_t whoami = 0;
-  uint8_t  flags = 0;
-  uint32_t seq = 0;
+  uint8_t  hops = 0;            // relays between us and the peer (direct: 0)
+  uint8_t  flags = 0;           // flags of its last direct packet
+  uint32_t seq = 0;             // seq of its last direct packet
   int16_t  rssi = 0;
-  uint64_t lastHeardUs = 0;   // local time of reception
-  uint64_t refTimeUs = 0;     // local time of the sender's reference instant
+  uint64_t lastHeardUs = 0;     // local time of its last direct packet
+  uint64_t lastSeenUs = 0;      // local time of the freshest knowledge (direct or relayed)
+  uint64_t leftAtUs = 0;        // local time it announced leaving (left == true)
   float    baseHz = 0;
+
+  // Phase snapshot: the peer's rate model at refTimeUs, from its own packet
+  // (snapshotHops 0) or reconstructed from a relay entry.
+  bool     hasSnapshot = false;
+  bool     snapshotSynced = false;  // the peer was synced: its phase counts in the average
+  uint8_t  snapshotHops = 0;
+  uint32_t snapshotRound = 0;       // round of the peer's phase at refTimeUs
+  uint64_t refTimeUs = 0;           // local time of the snapshot's reference instant
   float    targetHz = 0;
   float    rateHz = 0;
   uint32_t rampRemainingUs = 0;
-  Phase    phase = 0;         // sender phase at refTimeUs
+  Phase    phase = 0;               // peer phase at refTimeUs
 };
 
 // The output of the library: everything an interface needs.
@@ -77,11 +93,14 @@ struct SyncState {
   float     baseHz = 0;        // own base abstract rate (constant)
   float     targetHz = 0;      // consensus target (mean of online bases)
   float     rateHz = 0;        // current abstract rate: ramp + phase correction
-  float     correctionHz = 0;  // phase-lock part of rateHz
-  float     phaseErrorCycles = 0;  // mean phase error to synced peers (diagnostics)
+  float     correctionHz = 0;  // phase-lock part of rateHz (constant within a round)
+  float     phaseErrorCycles = 0;  // mean phase error to synced peers at the last round boundary
   Phase     phase = 0;         // current phase (cycles, Q32.32)
   uint32_t  phaseEpoch = 0;    // incremented on every phase jump (seek / re-home!)
-  uint8_t   onlinePeers = 0;
+  uint32_t  round = 0;         // current phase-lock round (whole cycles / round length)
+  float     driftHz = 0;       // learnt clock drift compensation (part of correctionHz)
+  uint8_t   onlinePeers = 0;   // members of the group, direct and relayed
+  uint8_t   directPeers = 0;   // members heard directly
   bool      ramping = false;
 };
 
@@ -111,7 +130,9 @@ class Node {
   bool txDue(uint64_t nowUs) const;
 
   // Build the packet to transmit. Start the transmission right after this
-  // call: the packet's phase refers to `nowUs`. Returns its length (0 on error).
+  // call: the packet's phase refers to `nowUs`. Returns its length (0 on
+  // error); the length grows with the number of known peers, up to
+  // kMaxPacketLen - size `out` for that.
   size_t buildPacket(uint8_t *out, size_t cap, uint64_t nowUs);
 
   // Report the transmission result: sent=false when the channel was busy
@@ -143,13 +164,23 @@ class Node {
   float rampedHz(uint64_t nowUs) const;
   uint32_t rampRemainingUs(uint64_t nowUs) const;
   Phase predictPeerPhase(const PeerInfo &p, uint64_t nowUs) const;
+  float predictPeerRate(const PeerInfo &p, uint64_t nowUs) const;
+  uint32_t roundOf(Phase p) const { return phaseWholeCycles(p) / roundCycles_; }
   bool peerIsSynced(const PeerInfo &p) const;
   bool peerIsEstablished(const PeerInfo &p) const;
+  bool peerIsAlive(const PeerInfo &p, uint64_t nowUs) const;
   uint8_t countOnline() const;
+  uint8_t countDirect() const;
+  int findPeer(uint16_t whoami) const;
+  int allocPeer(uint16_t whoami, uint64_t nowUs);
+  void setPeerOnline(PeerInfo &p, bool online, bool leftEvent);
+  void markLeft(PeerInfo &p, uint64_t atUs, uint8_t hops);
+  void onRelay(const RelayEntry &e, const Packet &pkt, uint64_t refTimeUs, uint64_t nowUs);
   void expirePeers(uint64_t nowUs);
   void finishJoin(uint64_t nowUs);
   void updateTarget(uint64_t nowUs);
   void updatePhaseLock(uint64_t nowUs);
+  void roundCorrection(uint64_t nowUs);
   void jumpPhase(Phase to);
   void setState(NodeState s, uint64_t nowUs);
   void goOffline(uint64_t nowUs);
@@ -173,7 +204,10 @@ class Node {
   float    targetHz_ = 0;
   uint64_t rampStartUs_ = 0;
   float    correctionHz_ = 0;
+  float    driftHz_ = 0;
   float    phaseErrorCycles_ = 0;
+  uint32_t roundCycles_ = 1;
+  uint32_t round_ = 0;
   float    rateOutHz_ = 0;  // at lastUpdateUs_
   uint32_t phaseEpoch_ = 0;
 

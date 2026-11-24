@@ -46,8 +46,22 @@ struct Config {
   // --- Rate ramp ------------------------------------------------------------
   uint32_t rampUs = 1000000;        // time to move from one target to the next
 
-  // --- Phase lock -------------------------------------------------------------
-  float phaseLockTauS          = 2.0f;   // time constant of the phase correction
+  // --- Phase lock (rounds) ------------------------------------------------------
+  // The phase correction changes only at round boundaries and is constant in
+  // between, so every node can predict every other node's phase exactly from
+  // relayed information. A round is a fixed number of cycles of the shared
+  // phase: round(commonBaseHz * roundUs) cycles, about roundUs long.
+  // Phases relayed over h hops only arrive within the same round if
+  //   roundUs >= (h + 1) * (txPeriodUs + txJitterUs)
+  // (default 10 s: up to 3 hops). Farther nodes still count for the target and
+  // still pull indirectly; they just miss some rounds of the average.
+  uint32_t roundUs             = 10000000;
+  // Clock drift learning: each round, driftGain of the remaining error is
+  // learnt as a permanent rate offset - but only as much error as a crystal
+  // off by maxDriftPpm could cause in one round. Steps (joins, target
+  // changes) are far larger and are not mistaken for drift.
+  float driftGain              = 0.5f;   // 0 = off
+  float maxDriftPpm            = 100.0f; // relative clock error, node vs group
   float maxPhaseCorrection     = 0.02f;  // max correction, fraction of target rate
   float phaseLockWindowCycles  = 5.0f;   // larger errors are fixed by a jump, not by slewing
 

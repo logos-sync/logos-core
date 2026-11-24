@@ -11,8 +11,36 @@ namespace {
 constexpr float kTargetEpsilonHz = 1e-5f;
 constexpr uint8_t kMaxLeaveAttempts = 5;
 constexpr double kSilentAdjustCycles = 0.01;  // phase alignments below this are not reported as a jump
+// Relayed information may be this many broadcast periods older per hop
+// before the peer counts as gone. One lost packet on the path must not drop
+// a peer at one node only (its target would then differ from everyone else's).
+constexpr uint64_t kHopSlackPeriods = 2;
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// A packet from a node in this state carries a phase that counts for the lock.
+inline bool flagsSynced(uint8_t flags) { return (flags & (kFlagJoining | kFlagAlone | kFlagLeaving)) == 0; }
+
+// Round to an int16, false when out of range.
+inline bool toInt16(double v, int16_t &out) {
+  const double r = floor(v + 0.5);
+  if (!(r >= -32767.0 && r <= 32767.0)) {
+    return false;
+  }
+  out = static_cast<int16_t>(r);
+  return true;
+}
+
+// Relay age of something last known at atUs, rounded UP so that relayed
+// information can never get fresher on its way (no ghosts kept alive in
+// loops). 255 means "does not fit": such entries are not relayed.
+inline uint8_t ageUnits(uint64_t nowUs, uint64_t atUs) {
+  if (nowUs <= atUs) {
+    return 0;
+  }
+  const uint64_t u = (nowUs - atUs + kRelayAgeUnitUs - 1) / kRelayAgeUnitUs;
+  return u > 255 ? 255 : static_cast<uint8_t>(u);
+}
 
 }  // namespace
 
@@ -70,6 +98,9 @@ Node::Node(const Config &cfg, uint16_t whoami, uint32_t randomSeed)
   if (rng_ == 0) {
     rng_ = 0x9E3779B9u;
   }
+  // Round length in whole cycles of the shared phase: the same on every node.
+  const double rc = floor(static_cast<double>(cfg_.commonBaseHz) * static_cast<double>(cfg_.roundUs) * 1e-6 + 0.5);
+  roundCycles_ = rc < 1.0 ? 1u : (rc > 4.0e9 ? 4000000000u : static_cast<uint32_t>(rc));
 }
 
 void Node::begin(uint64_t nowUs) {
@@ -80,6 +111,8 @@ void Node::begin(uint64_t nowUs) {
   rampStartUs_ = nowUs;
   rateOutHz_ = baseHz_;
   correctionHz_ = 0;
+  driftHz_ = 0;
+  round_ = roundOf(phase_);
   // First broadcast at a random point within one period so that nodes
   // powered on together do not transmit in lockstep.
   nextTxUs_ = nowUs + randomRange(0, cfg_.txPeriodUs);
@@ -117,7 +150,7 @@ void Node::update(uint64_t nowUs) {
       }
       break;
     case NodeState::Synced:
-      if (countOnline() == 0) {
+      if (countDirect() == 0) {
         setState(NodeState::Alone, nowUs);
       }
       break;
@@ -157,9 +190,10 @@ uint32_t Node::rampRemainingUs(uint64_t nowUs) const {
   return static_cast<uint32_t>(cfg_.rampUs - elapsed);
 }
 
-// target = mean of the base rates of this node and of every online peer
-// (Joining/Alone peers included: they are part of the group's membership,
-// they just do not pull on the phase). Isolated: own base.
+// target = mean of the base rates of this node and of every member of the
+// group, heard directly or through relays (Joining/Alone peers included: they
+// are part of the membership, they just do not pull on the phase).
+// Isolated: own base.
 void Node::updateTarget(uint64_t nowUs) {
   double sum = baseHz_;
   uint16_t n = 1;
@@ -197,7 +231,8 @@ Phase Node::phaseAt(uint64_t nowUs) const {
 // Where a peer's phase is now, assuming it follows the rate model it
 // announced: linear ramp from rateHz to targetHz over rampRemaining, then
 // constant targetHz. With no ramp in progress the announced rate (which
-// includes its phase correction) is held.
+// includes its phase correction) is held. Corrections only change at round
+// boundaries, so within a round the prediction is exact up to clock drift.
 Phase Node::predictPeerPhase(const PeerInfo &p, uint64_t nowUs) const {
   const double dt = nowUs > p.refTimeUs ? static_cast<double>(nowUs - p.refTimeUs) * 1e-6 : 0.0;
   const double r0 = p.rateHz;
@@ -216,14 +251,24 @@ Phase Node::predictPeerPhase(const PeerInfo &p, uint64_t nowUs) const {
   return phaseAddCycles(p.phase, cycles);
 }
 
-// Synced peers take part in the phase lock.
-bool Node::peerIsSynced(const PeerInfo &p) const {
-  return p.online && (p.flags & (kFlagJoining | kFlagAlone | kFlagLeaving)) == 0;
+float Node::predictPeerRate(const PeerInfo &p, uint64_t nowUs) const {
+  if (p.rampRemainingUs == 0) {
+    return p.rateHz;
+  }
+  const uint64_t dt = nowUs > p.refTimeUs ? nowUs - p.refTimeUs : 0;
+  if (dt >= p.rampRemainingUs) {
+    return p.targetHz;
+  }
+  const float k = static_cast<float>(dt) / static_cast<float>(p.rampRemainingUs);
+  return p.rateHz + (p.targetHz - p.rateHz) * k;
 }
 
-// Established peers (synced or alone) own a timeline a joiner should adopt.
+// Synced direct peers can trigger a phase jump.
+bool Node::peerIsSynced(const PeerInfo &p) const { return p.online && p.direct && flagsSynced(p.flags); }
+
+// Established direct peers (synced or alone) own a timeline a joiner should adopt.
 bool Node::peerIsEstablished(const PeerInfo &p) const {
-  return p.online && (p.flags & (kFlagJoining | kFlagLeaving)) == 0;
+  return p.online && p.direct && (p.flags & (kFlagJoining | kFlagLeaving)) == 0;
 }
 
 void Node::jumpPhase(Phase to) {
@@ -232,21 +277,26 @@ void Node::jumpPhase(Phase to) {
   e.value = static_cast<float>(phaseDiffCycles(to, phase_));
   phase_ = to;
   ++phaseEpoch_;
+  // The round's correction was computed for the old phase: keep only the
+  // learnt drift until the next round boundary.
+  round_ = roundOf(phase_);
+  correctionHz_ = driftHz_;
   pushEvent(e);
 }
 
-// Synced only. Two mechanisms:
-//  - a synced peer AHEAD of us by more than phaseLockWindowCycles means we
-//    belong to a different timeline (e.g. two groups merging): jump to the
-//    most-advanced one. Peers far BEHIND are ignored - they will jump to us.
-//    "Highest phase wins" is deterministic, so all nodes agree without a leader.
-//  - otherwise slew: correction = mean(error to synced peers, self = 0) / tau,
-//    clamped to +/- maxPhaseCorrection * target. Every node applies the same
-//    symmetric rule, so the group converges to its common mean phase.
+// Synced only.
+//  - Jump: a direct synced peer AHEAD of us by more than phaseLockWindowCycles
+//    means we belong to a different timeline (e.g. two groups merging): jump
+//    to the most-advanced one. Peers far BEHIND are ignored - they will jump
+//    to us. "Highest phase wins" is deterministic: no leader needed.
+//  - Round: at every round boundary roundCorrection() sets the correction
+//    for the whole next round.
 void Node::updatePhaseLock(uint64_t nowUs) {
-  correctionHz_ = 0;
-  phaseErrorCycles_ = 0;
   if (nodeState_ != NodeState::Synced) {
+    correctionHz_ = 0;
+    driftHz_ = 0;
+    phaseErrorCycles_ = 0;
+    round_ = roundOf(phase_);
     return;
   }
 
@@ -270,13 +320,36 @@ void Node::updatePhaseLock(uint64_t nowUs) {
     jumpPhase(jumpTo);
   }
 
+  const uint32_t r = roundOf(phase_);
+  if (r != round_) {
+    round_ = r;
+    roundCorrection(nowUs);
+  }
+}
+
+// Round boundary. Every synced member of the network - heard directly, or
+// relayed with a snapshot from this or the previous round - counts with equal
+// weight:
+//   error      = mean(predicted peer phase - own phase, self = 0)
+//   correction = drift + error / roundDuration       (constant for the round)
+//   drift     += driftGain * clamp(error, what maxDriftPpm can cause in a round) / roundDuration
+// All nodes see (almost) the same snapshot, so they all move to the same group
+// mean within one round, whatever the topology. The clamp keeps steps (joins,
+// target changes) out of the drift estimate: they would overshoot and then
+// take many rounds to unlearn.
+void Node::roundCorrection(uint64_t nowUs) {
+  const double window = cfg_.phaseLockWindowCycles;
   double sum = 0;
   uint16_t n = 1;  // ourselves, error 0
   for (uint8_t i = 0; i < kMaxPeers; ++i) {
-    if (!peerIsSynced(peers_[i])) {
+    const PeerInfo &p = peers_[i];
+    if (!p.online || !p.hasSnapshot || !p.snapshotSynced) {
       continue;
     }
-    const double err = phaseDiffCycles(predictPeerPhase(peers_[i], nowUs), phase_);
+    if (static_cast<uint32_t>(round_ - p.snapshotRound) > 1u) {
+      continue;  // older: its correction has changed since, the prediction is off
+    }
+    const double err = phaseDiffCycles(predictPeerPhase(p, nowUs), phase_);
     if (fabs(err) <= window) {
       sum += err;
       ++n;
@@ -286,18 +359,24 @@ void Node::updatePhaseLock(uint64_t nowUs) {
   phaseErrorCycles_ = static_cast<float>(meanErr);
 
   const float limit = cfg_.maxPhaseCorrection * targetHz_;
-  const float tau = cfg_.phaseLockTauS > 0 ? cfg_.phaseLockTauS : 1.0f;
-  correctionHz_ = clampf(static_cast<float>(meanErr / tau), -limit, limit);
+  const double roundS = targetHz_ > 0 ? static_cast<double>(roundCycles_) / targetHz_ : 1.0;
+  const float closeHz = static_cast<float>(meanErr / roundS);
+  const double driftFraction = static_cast<double>(cfg_.maxDriftPpm) * 1e-6;
+  const double plausible = driftFraction * roundCycles_;  // cycles a crystal can drift in one round
+  const double learn = meanErr > plausible ? plausible : (meanErr < -plausible ? -plausible : meanErr);
+  const float driftLimit = static_cast<float>(driftFraction) * targetHz_;
+  driftHz_ = clampf(driftHz_ + static_cast<float>(cfg_.driftGain * learn / roundS), -driftLimit, driftLimit);
+  correctionHz_ = clampf(driftHz_ + closeHz, -limit, limit);
 }
 
-// End of the join window: pick the phase to adopt.
+// End of the join window: pick the phase to adopt (direct peers only).
 //  - established peers exist (synced, or alone = a group of one): adopt
 //    their timeline (mean of those within the lock window of the most
 //    advanced one). The joiner adapts; a group never jumps because of a joiner.
 //  - only joining peers (e.g. powered on together): the most advanced phase
 //    wins, deterministically, without a leader.
 void Node::finishJoin(uint64_t nowUs) {
-  if (countOnline() == 0) {
+  if (countDirect() == 0) {
     setState(NodeState::Alone, nowUs);
     return;
   }
@@ -306,7 +385,7 @@ void Node::finishJoin(uint64_t nowUs) {
   Phase maxEstablished = 0;
   Phase maxAny = phase_;
   for (uint8_t i = 0; i < kMaxPeers; ++i) {
-    if (!peers_[i].online) {
+    if (!peers_[i].online || !peers_[i].direct) {
       continue;
     }
     const Phase predicted = predictPeerPhase(peers_[i], nowUs);
@@ -366,16 +445,99 @@ uint8_t Node::countOnline() const {
   return n;
 }
 
+uint8_t Node::countDirect() const {
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < kMaxPeers; ++i) {
+    if (peers_[i].online && peers_[i].direct) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+// Heard directly, or relayed information fresh enough for its hop count:
+// every relay adds up to one broadcast period of delay, more with packet loss.
+bool Node::peerIsAlive(const PeerInfo &p, uint64_t nowUs) const {
+  if (p.left) {
+    return false;
+  }
+  if (p.direct) {
+    return true;
+  }
+  const uint64_t limit = cfg_.staleUs + static_cast<uint64_t>(p.hops) * kHopSlackPeriods * (cfg_.txPeriodUs + cfg_.txJitterUs);
+  return nowUs <= p.lastSeenUs || nowUs - p.lastSeenUs <= limit;
+}
+
+int Node::findPeer(uint16_t whoami) const {
+  for (uint8_t i = 0; i < kMaxPeers; ++i) {
+    if (peers_[i].used && peers_[i].whoami == whoami) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// A free slot: unused first, then the offline peer known longest ago (a
+// tombstone that is still being relayed is kept).
+int Node::allocPeer(uint16_t whoami, uint64_t nowUs) {
+  int slot = -1;
+  for (uint8_t i = 0; i < kMaxPeers; ++i) {
+    const PeerInfo &p = peers_[i];
+    if (!p.used) {
+      slot = i;
+      break;
+    }
+    if (p.online || (p.left && nowUs - p.leftAtUs <= cfg_.staleUs)) {
+      continue;
+    }
+    if (slot < 0 || p.lastSeenUs < peers_[slot].lastSeenUs) {
+      slot = i;
+    }
+  }
+  if (slot >= 0) {
+    peers_[slot] = PeerInfo();
+    peers_[slot].used = true;
+    peers_[slot].whoami = whoami;
+    peers_[slot].baseHz = baseHzForWhoami(cfg_, whoami);  // same config on every node
+  }
+  return slot;
+}
+
+void Node::setPeerOnline(PeerInfo &p, bool online, bool leftEvent) {
+  if (p.online == online) {
+    return;
+  }
+  p.online = online;
+  Event e;
+  e.type = online ? EventType::PeerOnline : (leftEvent ? EventType::PeerLeft : EventType::PeerOffline);
+  e.whoami = p.whoami;
+  pushEvent(e);
+}
+
+void Node::markLeft(PeerInfo &p, uint64_t atUs, uint8_t hops) {
+  p.left = true;
+  p.leftAtUs = atUs;
+  p.hops = hops;
+  p.direct = false;
+  p.hasSnapshot = false;
+  setPeerOnline(p, false, true);
+}
+
 void Node::expirePeers(uint64_t nowUs) {
+  bool anyDirect = false;
   for (uint8_t i = 0; i < kMaxPeers; ++i) {
     PeerInfo &p = peers_[i];
     // (guard: lastHeardUs may be slightly ahead if the app's timestamps are)
-    if (p.online && nowUs > p.lastHeardUs && nowUs - p.lastHeardUs > cfg_.staleUs) {
-      p.online = false;
-      Event e;
-      e.type = EventType::PeerOffline;
-      e.whoami = p.whoami;
-      pushEvent(e);
+    if (p.direct && nowUs > p.lastHeardUs && nowUs - p.lastHeardUs > cfg_.staleUs) {
+      p.direct = false;
+    }
+    anyDirect = anyDirect || (p.used && p.direct);
+  }
+  for (uint8_t i = 0; i < kMaxPeers; ++i) {
+    PeerInfo &p = peers_[i];
+    // Relayed peers are only reachable through a direct one.
+    if (p.online && !(anyDirect && peerIsAlive(p, nowUs))) {
+      setPeerOnline(p, false, false);
     }
   }
 }
@@ -403,27 +565,12 @@ RxResult Node::onPacket(const uint8_t *data, size_t len, uint64_t refTimeUs, int
     return RxResult::OwnId;
   }
 
-  // Find the peer, or a free slot (unused first, then the offline peer heard
-  // longest ago).
-  int found = -1;
-  int freeSlot = -1;
-  for (uint8_t i = 0; i < kMaxPeers; ++i) {
-    if (peers_[i].used && peers_[i].whoami == pkt.whoami) {
-      found = i;
-      break;
-    }
-    if (!peers_[i].used) {
-      if (freeSlot < 0 || peers_[freeSlot].used) {
-        freeSlot = i;
-      }
-    } else if (!peers_[i].online && (freeSlot < 0 || (peers_[freeSlot].used && peers_[i].lastHeardUs < peers_[freeSlot].lastHeardUs))) {
-      freeSlot = i;
-    }
-  }
+  int found = findPeer(pkt.whoami);
 
-  // Replay protection: while a peer is online its sequence must increase.
-  // Once it went offline any sequence is accepted again (it may have rebooted).
-  if (found >= 0 && peers_[found].online && static_cast<int32_t>(pkt.seq - peers_[found].seq) <= 0) {
+  // Replay protection: while a peer is heard directly its sequence must
+  // increase. Once it went silent any sequence is accepted again (it may
+  // have rebooted).
+  if (found >= 0 && peers_[found].direct && static_cast<int32_t>(pkt.seq - peers_[found].seq) <= 0) {
     return RxResult::Replay;
   }
 
@@ -432,46 +579,43 @@ RxResult Node::onPacket(const uint8_t *data, size_t len, uint64_t refTimeUs, int
       PeerInfo &p = peers_[found];
       p.seq = pkt.seq;
       p.flags = pkt.flags;
-      if (p.online) {
-        p.online = false;
-        Event e;
-        e.type = EventType::PeerLeft;
-        e.whoami = p.whoami;
-        pushEvent(e);
-      }
+      markLeft(p, nowUs, 0);
     }
     return RxResult::Accepted;
   }
 
   if (found < 0) {
-    if (freeSlot < 0) {
+    found = allocPeer(pkt.whoami, nowUs);
+    if (found < 0) {
       return RxResult::TableFull;
     }
-    found = freeSlot;
-    peers_[found] = PeerInfo();
-    peers_[found].used = true;
-    peers_[found].whoami = pkt.whoami;
   }
 
   PeerInfo &p = peers_[found];
-  const bool wasOnline = p.online;
-  p.online = true;
+  p.direct = true;
+  p.left = false;
+  p.hops = 0;
   p.flags = pkt.flags;
   p.seq = pkt.seq;
   p.rssi = rssi;
   p.lastHeardUs = nowUs;
-  p.refTimeUs = refTimeUs;
+  if (nowUs > p.lastSeenUs) {
+    p.lastSeenUs = nowUs;
+  }
   p.baseHz = pkt.baseHz;
+  p.hasSnapshot = true;
+  p.snapshotSynced = flagsSynced(pkt.flags);
+  p.snapshotHops = 0;
+  p.snapshotRound = roundOf(pkt.phase);
+  p.refTimeUs = refTimeUs;
   p.targetHz = pkt.targetHz;
   p.rateHz = pkt.rateHz;
   p.rampRemainingUs = static_cast<uint32_t>(pkt.rampRemainingMs) * 1000u;
   p.phase = pkt.phase;
+  setPeerOnline(p, true, false);
 
-  if (!wasOnline) {
-    Event e;
-    e.type = EventType::PeerOnline;
-    e.whoami = p.whoami;
-    pushEvent(e);
+  for (uint8_t k = 0; k < pkt.relayCount; ++k) {
+    onRelay(pkt.relays[k], pkt, refTimeUs, nowUs);
   }
 
   if (nodeState_ == NodeState::Alone) {
@@ -481,6 +625,76 @@ RxResult Node::onPacket(const uint8_t *data, size_t len, uint64_t refTimeUs, int
     setState((pkt.flags & kFlagJoining) ? NodeState::Synced : NodeState::Joining, nowUs);
   }
   return RxResult::Accepted;
+}
+
+// One entry of a direct peer's relay list: what the sender knows about
+// another node. Its age says when anyone last heard that node directly.
+void Node::onRelay(const RelayEntry &e, const Packet &pkt, uint64_t refTimeUs, uint64_t nowUs) {
+  if (e.whoami == whoami_ || e.whoami == pkt.whoami) {
+    return;
+  }
+  const uint64_t ageUs = static_cast<uint64_t>(e.ageUnits) * kRelayAgeUnitUs;
+  const uint64_t seenUs = refTimeUs > ageUs ? refTimeUs - ageUs : 0;
+  uint8_t hops = static_cast<uint8_t>((e.info & kRelayHopsMask) + 1);
+  if (hops > kMaxHops) {
+    hops = kMaxHops;
+  }
+  int idx = findPeer(e.whoami);
+
+  if (e.info & kRelayLeft) {
+    // Forget the peer, unless we know of a later sign of life.
+    if (idx >= 0 && !peers_[idx].left && seenUs > peers_[idx].lastSeenUs) {
+      markLeft(peers_[idx], seenUs, hops);
+    }
+    return;
+  }
+
+  if (idx >= 0 && peers_[idx].left && seenUs <= peers_[idx].leftAtUs) {
+    return;  // older than its leaving
+  }
+  if (idx < 0) {
+    const uint64_t limit = cfg_.staleUs + static_cast<uint64_t>(hops) * kHopSlackPeriods * (cfg_.txPeriodUs + cfg_.txJitterUs);
+    if (nowUs > seenUs && nowUs - seenUs > limit) {
+      return;  // already stale
+    }
+    idx = allocPeer(e.whoami, nowUs);
+    if (idx < 0) {
+      return;  // table full
+    }
+  }
+
+  PeerInfo &p = peers_[idx];
+  p.left = false;
+  if (seenUs > p.lastSeenUs || p.lastSeenUs == 0) {
+    p.lastSeenUs = seenUs;
+    if (!p.direct) {
+      p.hops = hops;
+    }
+  }
+
+  // Phase snapshot, reconstructed relative to the sender (whose phase this
+  // very packet gives exactly). Never overrides a direct snapshot.
+  if (!p.direct && (e.info & kRelayPhase)) {
+    const Phase ph = phaseAddCycles(pkt.phase, e.phaseOffset * kRelayPhaseUnitCycles);
+    const uint32_t r = roundOf(ph);
+    const bool newerRound = static_cast<int32_t>(r - p.snapshotRound) > 0;
+    if (!p.hasSnapshot || newerRound || (r == p.snapshotRound && hops <= p.snapshotHops)) {
+      const float rateDiffHz = static_cast<float>(e.rateDiff * kRelayRateUnit * cfg_.commonBaseHz);
+      p.hasSnapshot = true;
+      p.snapshotSynced = true;
+      p.snapshotHops = hops;
+      p.snapshotRound = r;
+      p.refTimeUs = refTimeUs;
+      p.phase = ph;
+      p.rateHz = pkt.rateHz + rateDiffHz;
+      p.targetHz = pkt.targetHz + rateDiffHz;  // the sender's ramp, shifted
+      p.rampRemainingUs = static_cast<uint32_t>(pkt.rampRemainingMs) * 1000u;
+    }
+  }
+
+  if (peerIsAlive(p, nowUs)) {
+    setPeerOnline(p, true, false);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +724,49 @@ size_t Node::buildPacket(uint8_t *out, size_t cap, uint64_t nowUs) {
     pkt.flags = kFlagJoining;
   } else if (nodeState_ == NodeState::Alone) {
     pkt.flags = kFlagAlone;
+  }
+
+  // Relay list: every member we know, plus fresh tombstones. A leaving
+  // packet carries none.
+  const double rateUnitHz = kRelayRateUnit * cfg_.commonBaseHz;
+  for (uint8_t i = 0; i < kMaxPeers && !leavingPending_; ++i) {
+    const PeerInfo &p = peers_[i];
+    if (!p.used || pkt.relayCount >= kMaxRelayEntries) {
+      continue;
+    }
+    RelayEntry e;
+    e.whoami = p.whoami;
+    if (p.left) {
+      if (p.hops >= kMaxHops || nowUs < p.leftAtUs || nowUs - p.leftAtUs > cfg_.staleUs) {
+        continue;
+      }
+      e.ageUnits = ageUnits(nowUs, p.leftAtUs);
+      e.info = static_cast<uint8_t>(p.hops | kRelayLeft);
+    } else if (p.online) {
+      const uint8_t hops = p.direct ? 0 : p.hops;
+      e.ageUnits = ageUnits(nowUs, p.lastSeenUs);
+      if (hops >= kMaxHops || e.ageUnits == 255) {
+        continue;
+      }
+      e.info = hops;
+      // Phase relative to ours - only while the snapshot is still in the
+      // round it was taken in (the peer's correction has not changed since).
+      if (p.hasSnapshot && p.snapshotSynced && rateUnitHz > 0) {
+        const Phase ph = predictPeerPhase(p, nowUs);
+        int16_t offset;
+        int16_t rateDiff;
+        if (roundOf(ph) == p.snapshotRound &&
+            toInt16(phaseDiffCycles(ph, pkt.phase) / kRelayPhaseUnitCycles, offset) &&
+            toInt16((predictPeerRate(p, nowUs) - rateOutHz_) / rateUnitHz, rateDiff)) {
+          e.info |= kRelayPhase;
+          e.phaseOffset = offset;
+          e.rateDiff = rateDiff;
+        }
+      }
+    } else {
+      continue;
+    }
+    pkt.relays[pkt.relayCount++] = e;
   }
   return encodePacket(pkt, cfg_.netId, cfg_.key, out, cap);
 }
@@ -554,13 +811,14 @@ void Node::setIsolated(bool isolated, uint64_t nowUs) {
 
 void Node::goOffline(uint64_t nowUs) {
   for (uint8_t i = 0; i < kMaxPeers; ++i) {
-    peers_[i].online = false;  // forget the group: rejoining starts clean
+    peers_[i] = PeerInfo();  // forget the group: rejoining starts clean
   }
   setState(NodeState::Isolated, nowUs);
   leavingPending_ = true;
   leaveAttempts_ = 0;
   nextTxUs_ = nowUs;  // send the leaving packet right away
   correctionHz_ = 0;
+  driftHz_ = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -609,7 +867,10 @@ void Node::refreshState(uint64_t nowUs) {
   state_.phaseErrorCycles = phaseErrorCycles_;
   state_.phase = phase_;
   state_.phaseEpoch = phaseEpoch_;
+  state_.round = round_;
+  state_.driftHz = driftHz_;
   state_.onlinePeers = countOnline();
+  state_.directPeers = countDirect();
   state_.ramping = rampRemainingUs(nowUs) > 0;
 }
 

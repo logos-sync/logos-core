@@ -11,7 +11,7 @@ var LOGOS_UI = (function () {
   // ---- field indices of sim_get() (keep in sync with sim_api.cpp) ----------
   var F = { removed: 0, whoami: 1, slot: 2, state: 3, base: 4, target: 5, rate: 6, corr: 7,
     phaseErr: 8, phase: 9, epoch: 10, peers: 11, ramping: 12, ppm: 13, isolated: 14,
-    radioOff: 15, tx: 16, rx: 17 };
+    radioOff: 15, tx: 16, rx: 17, direct: 18, round: 19, drift: 20 };
   var STATES = ['Joining', 'Synced', 'Alone', 'Isolated'];
   var STATE_VAR = ['--joining', '--synced', '--alone', '--isolated'];
 
@@ -26,10 +26,13 @@ var LOGOS_UI = (function () {
     { k: 7, label: 'Ramp length', unit: 's', scale: 1e6, step: 0.1 },
     { k: 5, label: 'Offline timeout', unit: 's', scale: 1e6, step: 0.5 },
     { k: 6, label: 'Join window', unit: 's', scale: 1e6, step: 0.5 },
-    { k: 8, label: 'Phase-lock time constant', unit: 's', scale: 1, step: 0.1 },
+    { k: 8, label: 'Phase-lock round', unit: 's', scale: 1e6, step: 1 },
+    { k: 11, label: 'Drift learning gain', unit: '', scale: 1, step: 0.1 },
+    { k: 12, label: 'Max clock drift', unit: 'ppm', scale: 1, step: 10 },
     { k: 9, label: 'Max phase correction', unit: '%', scale: 0.01, step: 0.5 },
     { k: 10, label: 'Jump threshold', unit: 'cycles', scale: 1, step: 0.5 }
   ];
+  function cfgField(k) { return CFG.filter(function (f) { return f.k === k; })[0]; }
 
   var app = { cpr: 50, cpb: 25, accel: 0 };          // application conversions
   var chan = { loss: 0, noise: 0, drift: 0 };          // channel model
@@ -132,9 +135,9 @@ var LOGOS_UI = (function () {
     CFG.forEach(function (f) { f.input.value = round(M._sim_cfg_default(f.k) / f.scale); });
     var base = name === 'default' ? M._sim_cfg_default(0) : parseFloat(name);
     if (name !== 'default') {
-      CFG[0].input.value = base;
-      CFG[1].input.value = round(base * 0.2);
-      CFG[10].input.value = round(base * 0.1);
+      cfgField(0).input.value = base;
+      cfgField(1).input.value = round(base * 0.2);
+      cfgField(10).input.value = round(base * 0.1);
     }
     app.cpr = round(base);             // 60 rpm at the base rate
     app.cpb = round(base / 2);         // 120 bpm at the base rate
@@ -199,6 +202,35 @@ var LOGOS_UI = (function () {
       if (v) html += '<span><i style="background:' + v.color + '"></i>' + hex4(get(v.i, F.whoami)) + '</span>';
     });
     $('legend').innerHTML = html;
+    buildLinks();
+  }
+
+  // ---- radio links: which pairs hear each other ------------------------------------
+  function liveViews() { return views.filter(function (v) { return v; }); }
+
+  function buildLinks() {
+    var live = liveViews();
+    var head = function (v) { return '<th style="color:' + v.color + '">' + hex4(get(v.i, F.whoami)) + '</th>'; };
+    var html = '<table class="links"><tr><th></th>' + live.map(head).join('') + '</tr>';
+    live.forEach(function (a) {
+      html += '<tr>' + head(a);
+      live.forEach(function (b) {
+        if (a.i === b.i) { html += '<td class="self"></td>'; return; }
+        html += '<td><input type="checkbox" data-a="' + a.i + '" data-b="' + b.i + '"' +
+          (M._sim_get_link(a.i, b.i) ? ' checked' : '') + ' title="' + hex4(get(a.i, F.whoami)) + ' ↔ ' +
+          hex4(get(b.i, F.whoami)) + '"></td>';
+      });
+      html += '</tr>';
+    });
+    $('links').innerHTML = live.length > 1 ? html + '</table>' : '<p class="hint">Add a second node.</p>';
+  }
+
+  function setAllLinks(fn) {
+    var live = liveViews();
+    for (var a = 0; a < live.length; ++a) {
+      for (var b = a + 1; b < live.length; ++b) M._sim_set_link(live[a].i, live[b].i, fn(a, b) ? 1 : 0);
+    }
+    buildLinks();
   }
 
   function setupCanvas(c, w, h) {
@@ -293,7 +325,9 @@ var LOGOS_UI = (function () {
       ['MIDI', fmt(bpm, 2) + ' bpm'],
       ['phase vs group', fmt(v.offset, 3) + ' cyc'],
       ['motor lag', fmt(v.lagDeg, 1) + '°'],
-      ['peers / jumps', get(i, F.peers) + ' / ' + get(i, F.epoch)],
+      ['peers (direct)', get(i, F.peers) + ' (' + get(i, F.direct) + ')'],
+      ['round / jumps', get(i, F.round) + ' / ' + get(i, F.epoch)],
+      ['drift learnt', fmt(get(i, F.drift) * 1000, 2) + ' mHz'],
       ['tx / rx', get(i, F.tx) + ' / ' + get(i, F.rx)],
       ['clock drift', fmt(get(i, F.ppm), 1) + ' ppm']
     ];
@@ -467,6 +501,14 @@ var LOGOS_UI = (function () {
     };
     $('btnAdd4').onclick = function () { for (var k = 0; k < 4; ++k) addNode(0); };
     $('btnReset').onclick = function () { M._sim_restart(); resetViews(); };
+    $('links').addEventListener('change', function (e) {
+      var t = e.target;
+      if (t.dataset.a === undefined) return;
+      M._sim_set_link(+t.dataset.a, +t.dataset.b, t.checked ? 1 : 0);
+      buildLinks();  // mirror cell
+    });
+    $('btnLinksAll').onclick = function () { setAllLinks(function () { return true; }); };
+    $('btnLinksChain').onclick = function () { setAllLinks(function (a, b) { return b === a + 1; }); };
     $('btnApply').onclick = applyConfig;
     $('btnDefaults').onclick = function () { $('preset').value = 'default'; setPreset('default'); };
     $('preset').onchange = function () { if ($('preset').value !== 'custom') setPreset($('preset').value); };

@@ -192,6 +192,150 @@ static void test_sixteen_nodes_staggered_boot() {
 }
 
 // ---------------------------------------------------------------------------
+// Multi-hop: nodes that do not hear each other (relay lists)
+// ---------------------------------------------------------------------------
+
+static const uint16_t kIdMid = 30000;  // slot 457 -> 49.57 Hz
+
+// Only neighbours i, i+1 hear each other.
+static void makeChain(Sim &sim, size_t n) {
+  for (size_t a = 0; a < n; ++a) {
+    for (size_t b = a + 1; b < n; ++b) {
+      if (b != a + 1) sim.setLink(a, b, false);
+    }
+  }
+}
+
+static const PeerInfo *peerOf(Node &n, uint16_t whoami) {
+  for (uint8_t i = 0; i < Node::kMaxPeers; ++i) {
+    if (n.peer(i).used && n.peer(i).whoami == whoami) return &n.peer(i);
+  }
+  return nullptr;
+}
+
+// A - B - C: A and C never hear each other, yet all three agree on
+// membership, target and phase.
+static void chain_of_three(Sim &sim) {
+  sim.setRxNoiseUs(200);
+  sim.add(kIdLow, 0, 0, -20.0);
+  sim.add(kIdMid, 300000, 4000000, 0.0);
+  sim.add(kIdHigh, 600000, 9000000, +20.0);
+  makeChain(sim, 3);
+  sim.run(60 * kSec);
+}
+
+static void test_chain_of_three_knows_everyone() {
+  Sim sim(testConfig());
+  chain_of_three(sim);
+
+  const float mean = (45.15f + 49.57f + 54.15f) / 3.0f;
+  const uint8_t direct[3] = {1, 2, 1};
+  for (size_t i = 0; i < 3; ++i) {
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
+    TEST_ASSERT_EQUAL_UINT8(2, sim.state(i).onlinePeers);
+    TEST_ASSERT_EQUAL_UINT8(direct[i], sim.state(i).directPeers);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4, mean, sim.state(i).targetHz);
+  }
+  const PeerInfo *far = peerOf(sim.node(0), kIdHigh);
+  TEST_ASSERT_NOT_NULL(far);
+  TEST_ASSERT_TRUE(far->online);
+  TEST_ASSERT_FALSE(far->direct);
+  TEST_ASSERT_EQUAL_UINT8(1, far->hops);
+  TEST_ASSERT_TRUE(far->hasSnapshot);  // its phase arrives through B
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < 0.05);
+}
+
+// The button on C: A hears about it through B within one broadcast period,
+// long before any timeout.
+static void test_leaving_propagates_through_relays() {
+  Sim sim(testConfig());
+  chain_of_three(sim);
+  int leftAtA = 0;
+  sim.onEvent = [&leftAtA](size_t i, const Event &e) {
+    if (i == 0 && e.type == EventType::PeerLeft && e.whoami == kIdHigh) ++leftAtA;
+  };
+  sim.isolate(2, true);
+  sim.run(2500000);  // B's next broadcast is at most txPeriod + jitter away
+  TEST_ASSERT_EQUAL_INT(1, leftAtA);
+  TEST_ASSERT_EQUAL_UINT8(1, sim.state(0).onlinePeers);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (45.15f + 49.57f), sim.state(0).targetHz);
+
+  sim.run(30 * kSec);  // the tombstone must not come back as a member
+  TEST_ASSERT_EQUAL_UINT8(1, sim.state(0).onlinePeers);
+}
+
+// A powered-off node at the far end of A - B - C - D ages out everywhere and
+// is not kept alive by the others relaying it to each other.
+static void test_dead_node_expires_everywhere_without_ghosts() {
+  Config cfg = testConfig();
+  Sim sim(cfg);
+  sim.setRxNoiseUs(200);
+  const uint16_t ids[4] = {kIdLow, kIdMid, kIdHigh, 12345};
+  for (size_t i = 0; i < 4; ++i) sim.add(ids[i], i * 300000, i * 3000000, 0.0);
+  makeChain(sim, 4);
+  sim.run(60 * kSec);
+  for (size_t i = 0; i < 4; ++i) TEST_ASSERT_EQUAL_UINT8(3, sim.state(i).onlinePeers);
+
+  sim.remove(3);
+  // 3 hops from A: stale after staleUs + 3 * 2 * (period + jitter) = 19.2 s
+  sim.run(25 * kSec);
+  const float mean3 = (baseHzForWhoami(cfg, ids[0]) + baseHzForWhoami(cfg, ids[1]) + baseHzForWhoami(cfg, ids[2])) / 3.0f;
+  for (size_t i = 0; i < 3; ++i) {
+    TEST_ASSERT_EQUAL_UINT8(2, sim.state(i).onlinePeers);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4, mean3, sim.state(i).targetHz);
+  }
+  sim.run(60 * kSec);
+  for (size_t i = 0; i < 3; ++i) TEST_ASSERT_EQUAL_UINT8(2, sim.state(i).onlinePeers);
+}
+
+// A loses its only link: it does not keep the peers it knew through B.
+static void test_losing_only_link_drops_relayed_peers() {
+  Sim sim(testConfig());
+  chain_of_three(sim);
+  sim.setLink(0, 1, false);
+  sim.run(8 * kSec);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Alone), static_cast<int>(sim.state(0).state));
+  TEST_ASSERT_EQUAL_UINT8(0, sim.state(0).onlinePeers);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, 45.15, sim.state(0).rateHz);
+  sim.run(20 * kSec);  // B and C: the relayed copy of A ages out too
+  for (size_t i = 1; i < 3; ++i) {
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
+    TEST_ASSERT_EQUAL_UINT8(1, sim.state(i).onlinePeers);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (49.57f + 54.15f), sim.state(i).targetHz);
+  }
+}
+
+// Six nodes in a line with clock drift: one target everywhere, and the ends
+// (5 hops apart) stay within 1 ms at about 50 Hz.
+static void test_long_chain_locks_phase_end_to_end() {
+  Config cfg = testConfig();
+  Sim sim(cfg);
+  sim.setRxNoiseUs(100);
+  std::vector<size_t> ids;
+  double sumBase = 0;
+  for (size_t i = 0; i < 6; ++i) {
+    const uint16_t whoami = static_cast<uint16_t>(1000 + i * 9973);
+    ids.push_back(sim.add(whoami, i * 250000, i * 7000000, 20.0 - 8.0 * static_cast<double>(i)));
+    sumBase += baseHzForWhoami(cfg, whoami);
+  }
+  makeChain(sim, 6);
+  sim.run(300 * kSec);
+
+  double maxSpread = 0;
+  for (int k = 0; k < 60; ++k) {
+    sim.run(kSec);
+    const double s = sim.phaseSpread(ids);
+    if (s > maxSpread) maxSpread = s;
+  }
+  for (size_t i : ids) {
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
+    TEST_ASSERT_EQUAL_UINT8(5, sim.state(i).onlinePeers);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3, sumBase / 6.0, sim.state(i).targetHz);
+  }
+  TEST_ASSERT_TRUE(maxSpread < 0.05);
+}
+
+// ---------------------------------------------------------------------------
 // Direct API tests
 // ---------------------------------------------------------------------------
 
@@ -202,7 +346,7 @@ static void test_replay_duplicate_id_and_bad_key() {
   rx.begin(0);
   tx.begin(0);
 
-  uint8_t buf[64];
+  uint8_t buf[kMaxPacketLen];
   size_t len = tx.buildPacket(buf, sizeof(buf), 1000);
   TEST_ASSERT_EQUAL_INT(static_cast<int>(RxResult::Accepted), static_cast<int>(rx.onPacket(buf, len, 1000, -50, 1100)));
   TEST_ASSERT_EQUAL_INT(static_cast<int>(RxResult::Replay), static_cast<int>(rx.onPacket(buf, len, 1000, -50, 1200)));
@@ -252,10 +396,10 @@ static void test_isolated_node_is_silent_after_leaving_packet() {
   n.begin(0);
   n.setIsolated(true, 1000);
   TEST_ASSERT_TRUE(n.txDue(1000));
-  uint8_t buf[64];
-  TEST_ASSERT_EQUAL_UINT32(kPacketLen, n.buildPacket(buf, sizeof(buf), 1000));
+  uint8_t buf[kMaxPacketLen];
+  TEST_ASSERT_EQUAL_UINT32(kMinPacketLen, n.buildPacket(buf, sizeof(buf), 1000));
   Packet p;
-  TEST_ASSERT_EQUAL_INT(static_cast<int>(DecodeResult::Ok), static_cast<int>(decodePacket(buf, kPacketLen, cfg.netId, cfg.key, p)));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DecodeResult::Ok), static_cast<int>(decodePacket(buf, kMinPacketLen, cfg.netId, cfg.key, p)));
   TEST_ASSERT_TRUE(p.flags & kFlagLeaving);
   n.onTxDone(true, 1000);
   for (uint64_t t = 1000; t < 20 * kSec; t += 10000) {
@@ -274,6 +418,11 @@ int main(int, char **) {
   RUN_TEST(test_leaving_peer_removed_immediately);
   RUN_TEST(test_link_loss_then_merge);
   RUN_TEST(test_sixteen_nodes_staggered_boot);
+  RUN_TEST(test_chain_of_three_knows_everyone);
+  RUN_TEST(test_leaving_propagates_through_relays);
+  RUN_TEST(test_dead_node_expires_everywhere_without_ghosts);
+  RUN_TEST(test_losing_only_link_drops_relayed_peers);
+  RUN_TEST(test_long_chain_locks_phase_end_to_end);
   RUN_TEST(test_replay_duplicate_id_and_bad_key);
   RUN_TEST(test_tx_schedule_period_jitter_and_retry);
   RUN_TEST(test_isolated_node_is_silent_after_leaving_packet);

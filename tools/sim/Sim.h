@@ -120,7 +120,7 @@ class Sim {
       const uint64_t t = n.local(now_);
       n.node.update(t);
       if (n.node.txDue(t)) {
-        uint8_t buf[64];
+        uint8_t buf[logos::kMaxPacketLen];
         const size_t len = n.node.buildPacket(buf, sizeof(buf), t);
         ++packetsSent;
         ++n.txCount;

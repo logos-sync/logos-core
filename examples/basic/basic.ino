@@ -14,7 +14,11 @@ static size_t radioReceive(uint8_t *, size_t, uint32_t *rxDoneMicros, int16_t *r
   (void)rssi;
   return 0;  // nothing received
 }
-static const uint32_t kTimeOnAirUs = 40000;      // from the radio driver, for kPacketLen bytes
+// Packets grow with the number of known peers (38 + 8 per peer bytes), so
+// the time on air depends on the length: ask the driver (RadioLib:
+// radio.getTimeOnAir(len)). SF7 / 250 kHz / CR 4/5: about 41 ms empty,
+// 128 ms with 15 peers; this linear fit is within ~2 ms.
+static uint32_t timeOnAirUs(size_t len) { return 13500 + 725 * static_cast<uint32_t>(len); }
 static const uint32_t kTxStartLatencyUs = 200;   // buildPacket() -> radio actually transmitting
 // -----------------------------------------------------------------------------
 
@@ -35,13 +39,13 @@ void setup() {
 void loop() {
   const uint64_t now = clock64.extend(micros());
 
-  uint8_t buf[64];
+  uint8_t buf[logos::kMaxPacketLen];
   uint32_t rxDone;
   int16_t rssi;
   const size_t len = radioReceive(buf, sizeof(buf), &rxDone, &rssi);
   if (len > 0) {
     const uint64_t rxDone64 = now - static_cast<uint32_t>(micros() - rxDone);
-    node->onPacket(buf, len, rxDone64 - kTimeOnAirUs - kTxStartLatencyUs, rssi, now);
+    node->onPacket(buf, len, rxDone64 - timeOnAirUs(len) - kTxStartLatencyUs, rssi, now);
   }
 
   node->update(now);

@@ -51,7 +51,11 @@ inline bool plausibleRate(float hz) { return isfinite(hz) && hz >= 0.0f && hz < 
 }  // namespace
 
 size_t encodePacket(const Packet &pkt, uint8_t netId, const uint8_t key[kKeyLen], uint8_t *out, size_t cap) {
-  if (cap < kPacketLen) {
+  if (pkt.relayCount > kMaxRelayEntries) {
+    return 0;
+  }
+  const size_t len = packetLen(pkt.relayCount);
+  if (cap < len) {
     return 0;
   }
   out[0] = kProtocolVersion;
@@ -69,11 +73,23 @@ size_t encodePacket(const Packet &pkt, uint8_t netId, const uint8_t key[kKeyLen]
     out[23 + i] = static_cast<uint8_t>(q3216 >> (8 * i));
   }
 
-  const uint64_t mac = siphash24(key, out, kPacketMacOffset);
-  for (int i = 0; i < 8; ++i) {
-    out[kPacketMacOffset + i] = static_cast<uint8_t>(mac >> (8 * i));
+  out[29] = pkt.relayCount;
+  for (size_t k = 0; k < pkt.relayCount; ++k) {
+    const RelayEntry &e = pkt.relays[k];
+    uint8_t *p = out + kPacketHeaderLen + k * kRelayEntryLen;
+    put16(p, e.whoami);
+    p[2] = e.ageUnits;
+    p[3] = e.info;
+    put16(p + 4, static_cast<uint16_t>(e.phaseOffset));
+    put16(p + 6, static_cast<uint16_t>(e.rateDiff));
   }
-  return kPacketLen;
+
+  const size_t macOffset = len - kPacketMacLen;
+  const uint64_t mac = siphash24(key, out, macOffset);
+  for (int i = 0; i < 8; ++i) {
+    out[macOffset + i] = static_cast<uint8_t>(mac >> (8 * i));
+  }
+  return len;
 }
 
 DecodeResult decodePacket(const uint8_t *in, size_t len, uint8_t netId, const uint8_t key[kKeyLen], Packet &out) {
@@ -83,17 +99,18 @@ DecodeResult decodePacket(const uint8_t *in, size_t len, uint8_t netId, const ui
   if (in[0] != kProtocolVersion) {
     return DecodeResult::BadVersion;
   }
-  if (len != kPacketLen) {
+  if (len < kMinPacketLen || len != packetLen(in[29])) {
     return DecodeResult::BadLength;
   }
   if (in[1] != netId) {
     return DecodeResult::WrongNetwork;
   }
 
-  const uint64_t mac = siphash24(key, in, kPacketMacOffset);
+  const size_t macOffset = len - kPacketMacLen;
+  const uint64_t mac = siphash24(key, in, macOffset);
   uint8_t diff = 0;  // constant-time compare
   for (int i = 0; i < 8; ++i) {
-    diff |= static_cast<uint8_t>(in[kPacketMacOffset + i] ^ static_cast<uint8_t>(mac >> (8 * i)));
+    diff |= static_cast<uint8_t>(in[macOffset + i] ^ static_cast<uint8_t>(mac >> (8 * i)));
   }
   if (diff != 0) {
     return DecodeResult::BadMac;
@@ -115,6 +132,21 @@ DecodeResult decodePacket(const uint8_t *in, size_t len, uint8_t netId, const ui
 
   if (p.whoami == 0 || !plausibleRate(p.baseHz) || !plausibleRate(p.targetHz) || !plausibleRate(p.rateHz)) {
     return DecodeResult::BadValue;
+  }
+
+  const size_t n = in[29];
+  for (size_t k = 0; k < n && p.relayCount < kMaxRelayEntries; ++k) {
+    const uint8_t *q = in + kPacketHeaderLen + k * kRelayEntryLen;
+    RelayEntry e;
+    e.whoami = get16(q);
+    if (e.whoami == 0) {
+      continue;
+    }
+    e.ageUnits = q[2];
+    e.info = q[3];
+    e.phaseOffset = static_cast<int16_t>(get16(q + 4));
+    e.rateDiff = static_cast<int16_t>(get16(q + 6));
+    p.relays[p.relayCount++] = e;
   }
   out = p;
   return DecodeResult::Ok;

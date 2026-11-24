@@ -34,6 +34,7 @@ struct Meta {
 logos::Config g_cfg;
 std::unique_ptr<Sim> g_sim;
 std::vector<Meta> g_meta;  // same indices as the Sim
+std::vector<std::vector<bool>> g_link;  // radio links between nodes, same indices
 std::deque<std::string> g_events;
 std::string g_eventOut;
 double g_lossPercent = 0;
@@ -101,9 +102,11 @@ double cfgGet(const logos::Config &c, int k) {
     case 5: return c.staleUs;
     case 6: return c.joinWindowUs;
     case 7: return c.rampUs;
-    case 8: return c.phaseLockTauS;
+    case 8: return c.roundUs;
     case 9: return c.maxPhaseCorrection;
     case 10: return c.phaseLockWindowCycles;
+    case 11: return c.driftGain;
+    case 12: return c.maxDriftPpm;
     default: return 0;
   }
 }
@@ -128,9 +131,11 @@ API void sim_cfg_set(int k, double v) {
     case 5: g_cfg.staleUs = toU32(v, 10000); break;
     case 6: g_cfg.joinWindowUs = toU32(v, 0); break;
     case 7: g_cfg.rampUs = toU32(v, 0); break;
-    case 8: g_cfg.phaseLockTauS = static_cast<float>(v < 0.01 ? 0.01 : v); break;
+    case 8: g_cfg.roundUs = toU32(v, 100000); break;
     case 9: g_cfg.maxPhaseCorrection = static_cast<float>(v < 0 ? 0 : v); break;
     case 10: g_cfg.phaseLockWindowCycles = static_cast<float>(v < 0 ? 0 : v); break;
+    case 11: g_cfg.driftGain = static_cast<float>(v < 0 ? 0 : (v > 1 ? 1 : v)); break;
+    case 12: g_cfg.maxDriftPpm = static_cast<float>(v < 0 ? 0 : v); break;
     default: break;
   }
 }
@@ -146,21 +151,29 @@ API void sim_set_channel(double lossPercent, double noiseUs, double maxDriftPpm)
   }
 }
 
-// Rebuilds all nodes (same ids and clock drift) with the current config.
+// Rebuilds all nodes (same ids, clock drift and radio links) with the current
+// config. Removed nodes are dropped, so indices may shift.
 API void sim_restart() {
-  std::vector<Meta> keep;
+  std::vector<size_t> keep;
   for (size_t i = 0; i < g_meta.size(); ++i) {
-    if (g_sim && !g_sim->removed(i)) {
-      Meta m = g_meta[i];
-      m.isolated = false;
-      keep.push_back(m);
-    }
+    if (g_sim && !g_sim->removed(i)) keep.push_back(i);
+  }
+  std::vector<Meta> metas;
+  std::vector<std::vector<bool>> links(keep.size(), std::vector<bool>(keep.size(), true));
+  for (size_t a = 0; a < keep.size(); ++a) {
+    Meta m = g_meta[keep[a]];
+    m.isolated = false;
+    metas.push_back(m);
+    for (size_t b = 0; b < keep.size(); ++b) links[a][b] = g_link[keep[a]][keep[b]];
   }
   buildSim();
-  g_meta.clear();
-  for (const Meta &m : keep) {
-    g_meta.push_back(m);
-    addToSim(m);
+  g_meta = metas;
+  g_link = links;
+  for (size_t i = 0; i < g_meta.size(); ++i) addToSim(g_meta[i]);
+  for (size_t a = 0; a < g_meta.size(); ++a) {
+    for (size_t b = a + 1; b < g_meta.size(); ++b) {
+      if (!g_link[a][b]) g_sim->setLink(a, b, false);
+    }
   }
 }
 
@@ -177,8 +190,20 @@ API int sim_add(int whoami) {
   m.isolated = false;
   m.radioOff = false;
   g_meta.push_back(m);
+  for (auto &row : g_link) row.push_back(true);
+  g_link.push_back(std::vector<bool>(g_meta.size(), true));
   return static_cast<int>(addToSim(m));
 }
+
+// Radio link between two nodes (both directions). A cut link: these two
+// nodes do not hear each other; everyone else still does.
+API void sim_set_link(int a, int b, int up) {
+  if (a == b) return;
+  g_link[a][b] = g_link[b][a] = up != 0;
+  g_sim->setLink(static_cast<size_t>(a), static_cast<size_t>(b), up != 0);
+}
+
+API int sim_get_link(int a, int b) { return a == b || g_link[a][b] ? 1 : 0; }
 
 API void sim_remove(int i) { g_sim->remove(static_cast<size_t>(i)); }
 
@@ -221,6 +246,9 @@ API double sim_get(int i, int k) {
     case 15: return g_meta[n].radioOff ? 1 : 0;
     case 16: return sn.txCount;
     case 17: return sn.rxCount;
+    case 18: return s.directPeers;
+    case 19: return s.round;
+    case 20: return s.driftHz;
     default: return 0;
   }
 }
