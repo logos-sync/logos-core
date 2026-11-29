@@ -1,6 +1,6 @@
 # logos-core
 
-**LOGOS — LOra Gossip Oscillator Sync.** A small C++ library that keeps a group of radio nodes running at the **same rate and the same phase**, without a master: every node gossips its state, every node computes the same consensus.
+**LOGOS — LOra Gossip OScillator.** A small C++ library that keeps a group of radio nodes running at the **same rate and the same phase**, without a master: every node gossips its state, every node computes the same consensus.
 
 *Logos* is the ancient Greek for *word*: the account a being gives of itself. Each node knows itself (its base rate comes from its own identity), expresses it in every packet, and reaches agreement with the others through dialogue, without a master. When a node falls silent, it returns to its own voice.
 

@@ -1,6 +1,6 @@
 #pragma once
 
-// LOGOS - LOra Gossip Oscillator Sync
+// LOGOS - LOra Gossip OScillator
 // Umbrella header of the logos-core library.
 
 #include "logos/Config.h"
