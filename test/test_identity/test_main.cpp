@@ -21,7 +21,9 @@ static void test_whoami_deterministic_and_nonzero() {
 }
 
 static void test_default_base_range_is_centered() {
-  Config cfg;  // 50 Hz, 10 Hz spread, 1000 slots
+  Config cfg;  // 136.1 Hz, +-10 % spread, 1000 slots
+  TEST_ASSERT_FLOAT_WITHIN(1e-6, 136.1, cfg.commonBaseHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, 27.22, cfg.spreadHz);
   double minHz = 1e9, maxHz = -1e9, sum = 0;
   for (uint32_t id = 1; id <= 0xFFFF; ++id) {
     const float b = baseHzForWhoami(cfg, static_cast<uint16_t>(id));
@@ -29,9 +31,9 @@ static void test_default_base_range_is_centered() {
     if (b > maxHz) maxHz = b;
     sum += b;
   }
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 45.00, minHz);
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 54.99, maxHz);
-  TEST_ASSERT_FLOAT_WITHIN(0.01, 50.0, sum / 0xFFFF);
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, 122.49, minHz);              // base - 10 %
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, 149.71 - 0.02722, maxHz);    // base + 10 % - one step
+  TEST_ASSERT_FLOAT_WITHIN(0.03, 136.1, sum / 0xFFFF);
 }
 
 static void test_every_slot_reachable() {

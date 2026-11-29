@@ -14,8 +14,8 @@ Every node controls something that moves periodically: a motor, a video, a sound
 
 | Interface (application side) | Conversion example |
 |---|---|
-| Motor | `rpm = rateHz * 60 / CYCLES_PER_REV` (50 cycles/rev: 50 Hz -> 60 rpm) |
-| MIDI clock | `bpm = rateHz * 60 / CYCLES_PER_BEAT` (25 cycles/beat: 50 Hz -> 120 bpm) |
+| Motor | `rpm = rateHz * 60 / CYCLES_PER_REV` (68.05 cycles/rev: 136.1 Hz -> 120 rpm) |
+| MIDI clock | `bpm = rateHz * 60 / CYCLES_PER_BEAT` (68.05 cycles/beat: 136.1 Hz -> 120 bpm) |
 | Video | `speed = rateHz / commonBaseHz` |
 | Trajectory | `position = trajectory(phase mod TRAJ_CYCLES)` |
 
@@ -39,7 +39,7 @@ slot = (whoami * slots) >> 16                 // 0 .. slots-1, evenly spread
 base = commonBaseHz + (slot - slots/2) * spreadHz / slots
 ```
 
-Defaults: `commonBaseHz = 50`, `spreadHz = 10`, `slots = 1000` → bases from **45.00 to 54.99 Hz** in 0.01 Hz steps, centered on 50 Hz. Two nodes may share a slot (≈11 % chance with 16 nodes); that is harmless, they simply prefer the same rate.
+Defaults: `commonBaseHz = 136.1` (`kDefaultBaseHz`), `spreadHz = 27.22` (20 %), `slots = 1000` → bases from **122.49 to 149.68 Hz** (±10 %) in 0.02722 Hz steps, centered on 136.1 Hz. 136.1 Hz is the "Om" frequency: the Earth's orbital frequency (one year) raised by 32 octaves - so the 32-bit whole-cycle counter of the phase wraps after exactly one year. Two nodes may share a slot (≈11 % chance with 16 nodes); that is harmless, they simply prefer the same rate.
 
 ## 3. Consensus (rate)
 
@@ -71,7 +71,7 @@ Each entry carries the peer's id, an **age** (time since *anyone* last heard tha
 ## 4. Phase alignment
 
 ### Representation
-`Phase` is an unsigned **Q32.32** number of cycles (32 bits whole cycles + 32 bits fraction), wrapping after 2³² cycles (~2.7 years at 50 Hz). Differences are wrap-safe. The whole-cycle count matters: interfaces align beats, motor revolutions or trajectory positions from it, not just the fraction of one 20 ms cycle.
+`Phase` is an unsigned **Q32.32** number of cycles (32 bits whole cycles + 32 bits fraction), wrapping after 2³² cycles (one year at 136.1 Hz). Differences are wrap-safe. The whole-cycle count matters: interfaces align beats, motor revolutions or trajectory positions from it, not just the fraction of one 7.3 ms cycle.
 
 ### Knowing a peer's phase without a shared clock
 Each packet carries the sender's phase at its **reference instant** (the moment it called `buildPacket`), plus its rate, target and remaining ramp time. The receiving application timestamps the end of reception in its radio interrupt and passes
@@ -94,7 +94,7 @@ The phase is corrected in **rounds**: a round is a fixed number of cycles of the
 - A relayed phase older than the previous round is ignored (that peer's correction changed since). Phases need about one period per hop to travel, so a 10 s round collects members up to 3 hops away; farther members still count for the target and still pull through the nodes in between.
 - **Jump** (a direct synced peer *ahead* by more than the window, e.g. two groups merging): jump to the most advanced phase. Peers far *behind* are ignored - they will jump to us. *Highest phase wins* is deterministic, so all nodes agree without a leader. A jump spreads about one period per hop.
 
-Measured in the simulator (16 nodes, 50 Hz, ±20 ppm clocks, 50 µs timestamp noise):
+Measured in the simulator (16 nodes, at the former 50 Hz default, ±20 ppm clocks, 50 µs timestamp noise; the times carry over to 136.1 Hz):
 
 | | before (neighbours only, continuous lock) | rounds + relays |
 |---|---|---|
@@ -231,8 +231,8 @@ The application owns: the radio driver and listen-before-talk (CAD), the receive
 
 | Field | Default | Meaning |
 |---|---|---|
-| `commonBaseHz` | 50.0 | center of the base rates |
-| `spreadHz` | 10.0 | width of the base range |
+| `commonBaseHz` | 136.1 | center of the base rates (`kDefaultBaseHz`) |
+| `spreadHz` | 27.22 | width of the base range (20 % of the center: ±10 %) |
 | `slots` | 1000 | number of distinct bases |
 | `txPeriodUs` | 2 000 000 | broadcast period |
 | `txJitterUs` | 200 000 | ± random jitter per period |
@@ -244,7 +244,7 @@ The application owns: the radio driver and listen-before-talk (CAD), the receive
 | `driftGain` | 0.5 | share of the remaining error learnt as clock drift per round (0 = off) |
 | `maxDriftPpm` | 100 | largest clock error, node vs group, that is learnt as drift |
 | `maxPhaseCorrection` | 0.02 | max correction (fraction of target) |
-| `phaseLockWindowCycles` | 5.0 | slew below, jump above |
+| `phaseLockWindowCycles` | 5.0 | slew below, jump above (37 ms at 136.1 Hz) |
 | `netId` | 0 | network id |
 | `key[16]` | zeros | network key - **set your own** |
 
@@ -265,54 +265,25 @@ Measured on the Feather M0 (SAMD21, no FPU): `sizeof(logos::Node)` ≈ 1.9 KB wi
 ## 9. Tests
 
 ```bash
-pio test -d lib/logos-core -e native      # from the logos-feather-m0 root
-pio test -e native                        # from the library folder
+pio test -e native
 ```
 
-Needs a host g++. The suites cover SipHash reference vectors, packet encoding (every single-bit corruption rejected), base distribution, and a **network simulator** (`tools/sim/Sim.h`) with per-node clock offsets and drift (±50 ppm) and receive-timestamp noise (±300 µs): two-node convergence, isolation and rejoin (only the returning node jumps), rejoin into a group, link loss and merge, 16 nodes with staggered boot (rate within 0.01 Hz, phase spread < 0.1 cycles), replay / duplicate id / wrong key, broadcast scheduling. Multi-hop: a 3-node chain where the ends never hear each other (same members, target and phase), leaving announced across a hop within one period, a powered-off node at the end of a 4-node chain ageing out everywhere without coming back as a ghost, losing the only link (relayed members dropped too), and a 6-node chain with drift held within 1 ms end to end.
+Needs a host g++. The suites cover SipHash reference vectors, packet encoding (every single-bit corruption rejected), base distribution, and a **network simulator** (`test/Sim.h`) with per-node clock offsets and drift (±50 ppm) and receive-timestamp noise (±300 µs): two-node convergence, isolation and rejoin (only the returning node jumps), rejoin into a group, link loss and merge, 16 nodes with staggered boot (rate within 200 ppm, phase spread < 2 ms), replay / duplicate id / wrong key, broadcast scheduling. Multi-hop: a 3-node chain where the ends never hear each other (same members, target and phase), leaving announced across a hop within one period, a powered-off node at the end of a 4-node chain ageing out everywhere without coming back as a ghost, losing the only link (relayed members dropped too), and a 6-node chain with drift held within 1 ms end to end.
 
 The simulator can cut single links and drop packets at random; it does not model collisions or time on air.
 
 ### Interactive simulator (browser)
 
-`tools/simulator` turns the same library code into an interactive page: the C++ in `src/logos` and `tools/sim/Sim.h` is compiled to WebAssembly, so nothing is reimplemented in JavaScript. The page is only the controls and the drawing.
+The interactive browser simulator compiles this library and `test/Sim.h` to WebAssembly, so nothing is reimplemented in JavaScript. It lives in [logos-configurator](https://github.com/logos-sync/logos-configurator) (`simulator/`); its history up to the move is in this repository (`tools/simulator`).
 
-- **Nodes:**
-  - Add nodes (random or a given whoami in hex) and remove them.
-  - Each node has a rotating gauge (a simulated motor), its state, base, target and rate, rpm, bpm, phase vs group, members (and how many it hears directly), round, jumps, learnt drift and tx/rx counts.
-  - **Isolate** is the node's button: it announces leaving and goes silent.
-  - **Radio** cuts its radio without telling it, simulating range or interference.
-- **Radio links:** a grid of node pairs; untick a pair and those two stop hearing each other. *Chain* links each node only to its neighbours in the list, *All in range* restores full coverage. Links survive *Apply & restart*.
-- **Parameters:**
-  - Every `logos::Config` field; applying rebuilds all nodes from boot with the same ids.
-  - Application conversions: cycles per motor revolution, cycles per MIDI beat, and the motor's maximum acceleration, to see a phase jump as a real shaft would follow it.
-  - Channel model: packet loss, receive-timestamp noise, clock drift.
-  - Presets: library defaults, Schumann 7.83 Hz, 432 Hz.
-- **Output:** a plot of rate and phase vs group over the last 60 s, the event log from the library, the sync spread, and speed control from 0.1× to 50×.
-
-Build (needs the [Emscripten SDK](https://emscripten.org/docs/getting_started/downloads.html)), then open `tools/simulator/dist/logos-sim.html` in any browser. It is a single file, works offline, needs no server.
-
-```powershell
-.\tools\simulator\build.ps1        # Windows (finds C:\emsdk by itself)
-```
-
-```bash
-./tools/simulator/build.sh         # Linux / macOS, after: source <emsdk>/emsdk_env.sh
-```
-
-| File | Role |
-|---|---|
-| `tools/sim/Sim.h` | network simulator, shared with the unit tests |
-| `tools/simulator/sim_api.cpp` | small C API for the page (create nodes, buttons, read values) |
-| `tools/simulator/ui.js` | page logic: drawing, unit conversion, motor model |
-| `tools/simulator/shell.html` | page layout and style |
+`test/Sim.h` stays here, next to the tests: it is the network simulation model of the unit tests and of the browser simulator.
 
 ## 10. Known limitations / open points
 
 - Membership spreads one period per hop: right after a node joins or leaves, nodes several hops apart use different targets for a few seconds. The phase difference this causes is removed in the next one or two rounds.
 - With every node relaying every member, packets grow with the network: 16 nodes all in range saturate the channel at the default period (see 6). Hidden nodes (two nodes that do not hear each other transmitting at once) collide at the node between them; channel activity detection can not prevent that, the transmit jitter makes it rare.
 - When two parts of a chain see different member sets for a while (e.g. lossy links), the drift learner can drift the whole group's rate slightly off the target, at most `maxDriftPpm`.
-- Phase rounds are whole cycles divided by the round length; when the 32-bit cycle counter wraps (2³² cycles, ~2.7 years at 50 Hz) one round is shorter.
+- Phase rounds are whole cycles divided by the round length; when the 32-bit cycle counter wraps (2³² cycles, one year at 136.1 Hz) one round is shorter.
 - Replay protection is relaxed after a peer goes offline (see 6).
 - A whoami collision (≈0.2 % for 16 nodes) makes two nodes ignore each other; reported as `DuplicateId`.
 - `IEEE-754` floats are assumed on all nodes (true for all targets in scope).
@@ -320,3 +291,7 @@ Build (needs the [Emscripten SDK](https://emscripten.org/docs/getting_started/do
 ## Versioning
 
 Library: semantic versions (git tags `v0.1.0`, ...). On-air protocol: `kProtocolVersion`, bumped on any packet change; nodes with different protocol versions ignore each other.
+
+## License
+
+GPL-3.0-or-later: free software, see [LICENSE](LICENSE). Changes you distribute must be shared under the same license.

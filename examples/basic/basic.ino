@@ -25,7 +25,7 @@ static const uint32_t kTxStartLatencyUs = 200;   // buildPacket() -> radio actua
 void setup() {
   Serial.begin(115200);
 
-  logos::Config cfg;  // defaults: 50 Hz +/- 5 Hz, 1000 slots, 2 s period, 1 s ramp
+  logos::Config cfg;  // defaults: 136.1 Hz +/- 10 %, 1000 slots, 2 s period, 1 s ramp
   cfg.netId = 1;
   const uint8_t key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};  // use your own secret
   memcpy(cfg.key, key, sizeof(key));

@@ -24,7 +24,7 @@ enum : uint8_t {
 
 constexpr uint8_t  kMaxHops = 15;                      // hop counts saturate here; such entries are not relayed
 constexpr uint32_t kRelayAgeUnitUs = 100000;           // age resolution: 0.1 s (max 25.5 s)
-constexpr double   kRelayPhaseUnitCycles = 1.0 / 4096; // phaseOffset resolution (range +-8 cycles)
+constexpr double   kRelayPhaseUnitCycles = 1.0 / 4096; // phaseOffset resolution (range +-8 cycles = +-59 ms at 136.1 Hz)
 constexpr double   kRelayRateUnit = 1e-5;              // rateDiff resolution, fraction of Config::commonBaseHz
 
 // What the sender knows about one other node of the network.

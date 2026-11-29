@@ -20,6 +20,11 @@ constexpr uint8_t kProtocolVersion = 1;
 
 constexpr size_t kKeyLen = 16;
 
+// Default common base rate: 136.1 Hz, the "Om" frequency (the Earth's orbital
+// frequency, 1 / 365.24 days, raised by 32 octaves). Applications derive their
+// conversions from it, e.g. cycles per motor revolution = kDefaultBaseHz * 60 / rpm.
+constexpr float kDefaultBaseHz = 136.1f;
+
 // Runtime configuration. Every node of one network must use the same values
 // (except where noted), otherwise their consensus diverges.
 //
@@ -30,9 +35,10 @@ struct Config {
   // --- Abstract rate: each node's base = commonBaseHz + its slot offset ----
   // slot = f(whoami) in [0, slots); base spans
   // [commonBaseHz - spreadHz/2, commonBaseHz + spreadHz/2) in steps of
-  // spreadHz/slots (default 45.00 .. 54.99 Hz, step 0.01 Hz).
-  float    commonBaseHz = 50.0f;
-  float    spreadHz     = 10.0f;
+  // spreadHz/slots. Default: 136.1 Hz ("Om": the Earth's year, 32 octaves up)
+  // +-10 %, i.e. 122.49 .. 149.68 Hz in steps of 0.02722 Hz.
+  float    commonBaseHz = kDefaultBaseHz;
+  float    spreadHz     = kDefaultBaseHz * 0.2f;
   uint16_t slots        = 1000;
 
   // --- Gossip (broadcast) timing ------------------------------------------

@@ -3,12 +3,12 @@
   "version": "0.1.0",
   "description": "LOGOS (LOra Gossip Oscillator Sync): leaderless rate and phase consensus for a group of radio nodes. Hardware- and interface-independent.",
   "keywords": ["consensus", "synchronization", "lora", "oscillator", "gossip"],
-  "license": "UNLICENSED",
+  "license": "GPL-3.0-or-later",
   "frameworks": "*",
   "platforms": "*",
   "headers": ["logos.h"],
   "export": {
-    "exclude": ["test", "tools", ".pio", "platformio.ini"]
+    "exclude": ["test", ".pio", "platformio.ini"]
   },
   "build": {
     "srcDir": "src",

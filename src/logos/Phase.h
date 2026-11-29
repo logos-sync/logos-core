@@ -7,12 +7,13 @@ namespace logos {
 
 // Phase of the abstract-rate oscillator, in cycles, as unsigned Q32.32 fixed
 // point: the upper 32 bits count whole cycles, the lower 32 bits are the
-// fraction of the current cycle. It wraps after 2^32 cycles (~2.7 years at
-// 50 Hz); differences are computed wrap-safe.
+// fraction of the current cycle. It wraps after 2^32 cycles (one year at the
+// default 136.1 Hz, which is the year raised by 32 octaves); differences are
+// computed wrap-safe.
 //
 // Fixed point (not float/double) so that a long-running counter keeps full
-// sub-microsecond resolution: a float would lose the fraction after a few
-// minutes at 50 Hz.
+// sub-microsecond resolution: a float would lose the fraction within a minute
+// at 136.1 Hz.
 typedef uint64_t Phase;
 
 constexpr double kPhaseOne = 4294967296.0;  // 1 cycle in Q32.32

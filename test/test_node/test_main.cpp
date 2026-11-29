@@ -3,7 +3,7 @@
 
 #include <vector>
 
-#include "../../tools/sim/Sim.h"
+#include "../Sim.h"
 #include "logos/Identity.h"
 
 using namespace logos;
@@ -12,8 +12,9 @@ static const uint64_t kSec = 1000000;
 
 // Ids chosen for well-separated bases with the default config:
 //   slot = id * 1000 >> 16
-static const uint16_t kIdLow = 1000;    // slot  15 -> 45.15 Hz
-static const uint16_t kIdHigh = 60000;  // slot 915 -> 54.15 Hz
+static const uint16_t kIdLow = 1000;    // slot  15 -> 122.90 Hz
+static const uint16_t kIdHigh = 60000;  // slot 915 -> 147.40 Hz
+static const uint16_t kIdMid = 30000;   // slot 457 -> 134.93 Hz
 
 static Config testConfig() {
   Config cfg;
@@ -22,6 +23,15 @@ static Config testConfig() {
   return cfg;
 }
 
+static const float kHzLow = baseHzForWhoami(testConfig(), kIdLow);
+static const float kHzMid = baseHzForWhoami(testConfig(), kIdMid);
+static const float kHzHigh = baseHzForWhoami(testConfig(), kIdHigh);
+
+// Tolerances in time and in relative terms, so they mean the same at any base rate:
+// a phase spread of `ms` milliseconds, a rate error of `ppm`.
+static double cyclesFor(double ms) { return ms * 1e-3 * testConfig().commonBaseHz; }
+static double hzFor(double ppm) { return ppm * 1e-6 * testConfig().commonBaseHz; }
+
 void setUp() {}
 void tearDown() {}
 
@@ -29,8 +39,9 @@ void tearDown() {}
 
 static void test_bases_of_test_ids() {
   Config cfg = testConfig();
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 45.15, baseHzForWhoami(cfg, kIdLow));
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 54.15, baseHzForWhoami(cfg, kIdHigh));
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, 122.8983, baseHzForWhoami(cfg, kIdLow));
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, 147.3963, baseHzForWhoami(cfg, kIdHigh));
+  TEST_ASSERT_FLOAT_WITHIN(1e-3, 134.9295, baseHzForWhoami(cfg, kIdMid));
 }
 
 static void test_lone_node_goes_alone_at_base_rate() {
@@ -40,10 +51,10 @@ static void test_lone_node_goes_alone_at_base_rate() {
 
   const SyncState &s = sim.state(0);
   TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Alone), static_cast<int>(s.state));
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 45.15, s.rateHz);
-  TEST_ASSERT_FLOAT_WITHIN(1e-5, 45.15, s.targetHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, kHzLow, s.rateHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-5, kHzLow, s.targetHz);
   // phase = base * elapsed (booted at the first 1 ms step)
-  TEST_ASSERT_FLOAT_WITHIN(0.01, 45.15 * 4.999, phaseWholeCycles(sim.phase(0)) + phaseFraction(sim.phase(0)));
+  TEST_ASSERT_FLOAT_WITHIN(0.01, kHzLow * 4.999, phaseWholeCycles(sim.phase(0)) + phaseFraction(sim.phase(0)));
 }
 
 // Converge two nodes with different clocks; node 1 boots later and must adopt
@@ -59,14 +70,14 @@ static void test_two_nodes_converge_rate_and_phase() {
   Sim sim(testConfig());
   converge_pair(sim);
 
-  const float mean = 0.5f * (45.15f + 54.15f);
+  const float mean = 0.5f * (kHzLow + kHzHigh);
   for (size_t i = 0; i < 2; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
     TEST_ASSERT_FLOAT_WITHIN(1e-4, mean, sim.state(i).targetHz);
-    TEST_ASSERT_FLOAT_WITHIN(0.01, mean, sim.state(i).rateHz);
+    TEST_ASSERT_FLOAT_WITHIN(hzFor(200), mean, sim.state(i).rateHz);
     TEST_ASSERT_EQUAL_UINT8(1, sim.state(i).onlinePeers);
   }
-  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) < 0.05);
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) < cyclesFor(1.0));
   TEST_ASSERT_EQUAL_UINT32(0, sim.state(0).phaseEpoch);  // the established node never jumps
   TEST_ASSERT_EQUAL_UINT32(1, sim.state(1).phaseEpoch);  // the joiner adopted once
 }
@@ -81,10 +92,10 @@ static void test_isolation_and_rejoin() {
   TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Isolated), static_cast<int>(sim.state(0).state));
   TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Alone), static_cast<int>(sim.state(1).state));
   // both ramped back to their own base
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 45.15, sim.state(0).rateHz);
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 54.15, sim.state(1).rateHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, kHzLow, sim.state(0).rateHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, kHzHigh, sim.state(1).rateHz);
 
-  sim.run(10 * kSec);  // drift apart by ~90 cycles
+  sim.run(10 * kSec);  // drift apart by ~245 cycles
   TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) > 10.0);
 
   const uint32_t epochA = sim.state(0).phaseEpoch;
@@ -93,7 +104,7 @@ static void test_isolation_and_rejoin() {
   for (size_t i = 0; i < 2; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
   }
-  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) < 0.05);
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) < cyclesFor(1.0));
   TEST_ASSERT_EQUAL_UINT32(epochA + 1, sim.state(0).phaseEpoch);  // the rejoining node adopted
   TEST_ASSERT_EQUAL_UINT32(epochB, sim.state(1).phaseEpoch);      // the remaining group did not jump
 }
@@ -106,16 +117,16 @@ static void test_rejoin_into_group_of_two() {
   sim.setRxNoiseUs(200);
   sim.add(kIdLow, 0, 0, -20.0);
   sim.add(kIdHigh, 200000, 5000000, +35.0);
-  sim.add(30000, 400000, 9000000, 0.0);  // slot 457 -> 49.57 Hz
+  sim.add(30000, 400000, 9000000, 0.0);  // kIdMid
   sim.run(20 * kSec);
-  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < 0.05);
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < cyclesFor(1.0));
 
   const uint32_t epoch0 = sim.state(0).phaseEpoch;
   const uint32_t epoch1 = sim.state(1).phaseEpoch;
   sim.isolate(2, true);
   sim.run(10 * kSec);
   TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(0).state));
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 49.65, sim.state(0).targetHz);  // mean of the two remaining bases
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (kHzLow + kHzHigh), sim.state(0).targetHz);  // mean of the two remaining bases
   TEST_ASSERT_FLOAT_WITHIN(1e-4, baseHzForWhoami(cfg, 30000), sim.state(2).rateHz);
 
   sim.isolate(2, false);
@@ -123,7 +134,7 @@ static void test_rejoin_into_group_of_two() {
   for (size_t i = 0; i < 3; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
   }
-  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < 0.05);
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < cyclesFor(1.0));
   TEST_ASSERT_EQUAL_UINT32(epoch0, sim.state(0).phaseEpoch);
   TEST_ASSERT_EQUAL_UINT32(epoch1, sim.state(1).phaseEpoch);
 }
@@ -134,7 +145,7 @@ static void test_leaving_peer_removed_immediately() {
   sim.isolate(0, true);
   sim.run(10000);  // 10 ms: leaving packet delivered, far below the stale timeout
   TEST_ASSERT_EQUAL_UINT8(0, sim.state(1).onlinePeers);
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 54.15, sim.state(1).targetHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, kHzHigh, sim.state(1).targetHz);
 }
 
 static void test_link_loss_then_merge() {
@@ -146,16 +157,16 @@ static void test_link_loss_then_merge() {
   for (size_t i = 0; i < 2; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Alone), static_cast<int>(sim.state(i).state));
   }
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 45.15, sim.state(0).rateHz);
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 54.15, sim.state(1).rateHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, kHzLow, sim.state(0).rateHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, kHzHigh, sim.state(1).rateHz);
 
   sim.setLink(0, 1, true);
   sim.run(15 * kSec);
   for (size_t i = 0; i < 2; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
-    TEST_ASSERT_FLOAT_WITHIN(0.01, 49.65, sim.state(i).rateHz);
+    TEST_ASSERT_FLOAT_WITHIN(hzFor(200), 0.5f * (kHzLow + kHzHigh), sim.state(i).rateHz);
   }
-  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) < 0.05);
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1}) < cyclesFor(1.0));
 }
 
 static void test_sixteen_nodes_staggered_boot() {
@@ -186,16 +197,15 @@ static void test_sixteen_nodes_staggered_boot() {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
     TEST_ASSERT_EQUAL_UINT8(15, sim.state(i).onlinePeers);
     TEST_ASSERT_FLOAT_WITHIN(1e-3, meanBase, sim.state(i).targetHz);
-    TEST_ASSERT_FLOAT_WITHIN(0.01, meanBase, sim.state(i).rateHz);
+    TEST_ASSERT_FLOAT_WITHIN(hzFor(200), meanBase, sim.state(i).rateHz);
   }
-  TEST_ASSERT_TRUE(sim.phaseSpread(ids) < 0.1);
+  TEST_ASSERT_TRUE(sim.phaseSpread(ids) < cyclesFor(2.0));
 }
 
 // ---------------------------------------------------------------------------
 // Multi-hop: nodes that do not hear each other (relay lists)
 // ---------------------------------------------------------------------------
 
-static const uint16_t kIdMid = 30000;  // slot 457 -> 49.57 Hz
 
 // Only neighbours i, i+1 hear each other.
 static void makeChain(Sim &sim, size_t n) {
@@ -228,7 +238,7 @@ static void test_chain_of_three_knows_everyone() {
   Sim sim(testConfig());
   chain_of_three(sim);
 
-  const float mean = (45.15f + 49.57f + 54.15f) / 3.0f;
+  const float mean = (kHzLow + kHzMid + kHzHigh) / 3.0f;
   const uint8_t direct[3] = {1, 2, 1};
   for (size_t i = 0; i < 3; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
@@ -242,7 +252,7 @@ static void test_chain_of_three_knows_everyone() {
   TEST_ASSERT_FALSE(far->direct);
   TEST_ASSERT_EQUAL_UINT8(1, far->hops);
   TEST_ASSERT_TRUE(far->hasSnapshot);  // its phase arrives through B
-  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < 0.05);
+  TEST_ASSERT_TRUE(sim.phaseSpread({0, 1, 2}) < cyclesFor(1.0));
 }
 
 // The button on C: A hears about it through B within one broadcast period,
@@ -258,7 +268,7 @@ static void test_leaving_propagates_through_relays() {
   sim.run(2500000);  // B's next broadcast is at most txPeriod + jitter away
   TEST_ASSERT_EQUAL_INT(1, leftAtA);
   TEST_ASSERT_EQUAL_UINT8(1, sim.state(0).onlinePeers);
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (45.15f + 49.57f), sim.state(0).targetHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (kHzLow + kHzMid), sim.state(0).targetHz);
 
   sim.run(30 * kSec);  // the tombstone must not come back as a member
   TEST_ASSERT_EQUAL_UINT8(1, sim.state(0).onlinePeers);
@@ -296,17 +306,17 @@ static void test_losing_only_link_drops_relayed_peers() {
   sim.run(8 * kSec);
   TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Alone), static_cast<int>(sim.state(0).state));
   TEST_ASSERT_EQUAL_UINT8(0, sim.state(0).onlinePeers);
-  TEST_ASSERT_FLOAT_WITHIN(1e-4, 45.15, sim.state(0).rateHz);
+  TEST_ASSERT_FLOAT_WITHIN(1e-4, kHzLow, sim.state(0).rateHz);
   sim.run(20 * kSec);  // B and C: the relayed copy of A ages out too
   for (size_t i = 1; i < 3; ++i) {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(NodeState::Synced), static_cast<int>(sim.state(i).state));
     TEST_ASSERT_EQUAL_UINT8(1, sim.state(i).onlinePeers);
-    TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (49.57f + 54.15f), sim.state(i).targetHz);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4, 0.5f * (kHzMid + kHzHigh), sim.state(i).targetHz);
   }
 }
 
 // Six nodes in a line with clock drift: one target everywhere, and the ends
-// (5 hops apart) stay within 1 ms at about 50 Hz.
+// (5 hops apart) stay within 1 ms.
 static void test_long_chain_locks_phase_end_to_end() {
   Config cfg = testConfig();
   Sim sim(cfg);
@@ -332,7 +342,7 @@ static void test_long_chain_locks_phase_end_to_end() {
     TEST_ASSERT_EQUAL_UINT8(5, sim.state(i).onlinePeers);
     TEST_ASSERT_FLOAT_WITHIN(1e-3, sumBase / 6.0, sim.state(i).targetHz);
   }
-  TEST_ASSERT_TRUE(maxSpread < 0.05);
+  TEST_ASSERT_TRUE(maxSpread < cyclesFor(1.0));
 }
 
 // ---------------------------------------------------------------------------

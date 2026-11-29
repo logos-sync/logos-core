@@ -3,7 +3,7 @@
 // Tiny discrete-time network simulator for logos-core.
 //
 // Shared by the unit tests (test/test_node) and the browser simulator
-// (tools/simulator). It drives real logos::Node objects - no protocol or
+// (logos-configurator, simulator/). It drives real logos::Node objects - no protocol or
 // consensus logic lives here.
 //
 // Every node has its own local clock (offset + drift in ppm) like real
